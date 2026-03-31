@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>sesh camera companion</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@300;400;500&display=swap');
+ 
+    
+
+        #setup-screen {
+            opacity: 1;
+        }
+
+        #setup-screen.hidden {
+            opacity: 0;
+        }
+
+        #main-screen {
+            opacity: 0;
+        }
+
+        #main-screen.visible {
+            opacity: 1;
+        }
+    </style>
+</head>
+<body>
+    <!--setup page-->
+    <div id="setup-screen">
+        <div class="logo">
+            <div class="logo-icon">📹</div>
+            <div class="logo-name">sesh camera companion</div>
+            <div class="logo-sub">camera node</div>
+        </div>
+
+        <div class="setup-card">
+            <div class="input-group">
+                <label>session room code</label>
+                <input type="text" id="room-input" maxlength="6" placeholder="ABC123" autocomplete="off" spellcheck="false">
+            </div>
+
+            <button class="btn-start" id="btn-start" disabled>
+                start monitoring
+            </button>
+        </div>
+
+        <p class="setup-note">
+            enter the room code from your Chrome extension.<br>
+            your camera feed stays on device, only pose data is sent.
+        </p>
+    </div>
+
+    <!--main page-->
+    <div id="main-screen">
+        <div class="camera-container">
+            <video id="video" autoplay playsinline muted></video>
+            <canvas id="canvas"></canvas>
+            <div id="cam-overlay" class="cam-overlay loading"></div>
+            
+            <div class="bracket tl"></div>
+            <div class="bracket tr"></div>
+            <div class="bracket bl"></div>
+            <div class="bracket br"></div>
+
+            <div class="no-face-banner" id="no-face-banner">
+                <span class="no-face-icon">🫥</span>
+                <div class="no-face-text">no face detected...</div>
+            </div>
+
+        </div>
+
+        <div class="data-panel">
+
+            <div class="conn-bar">
+                <div class="conn-left">
+                    <div class="conn-dot connecting" id="conn-dot"></div>
+                    <span id="conn-label">connecting...</span>
+                </div>
+                <div class="room-badge" id="room-badge"></div>
+            </div>
+
+            <div class="angles-row">
+                <div class="angles-box">
+                    <div class="angle-label">pitch</div>
+                    <div class="angle-value" id="val-pitch">-°</div>
+                    <div class="angle-bar-wrap">
+                        <div class="angle-bar" id="val-bar-pitch" style="width: 50%;"></div>
+                    </div>
+                </div>
+                <div class="angles-box">
+                    <div class="angle-label">yaw</div>
+                    <div class="angle-value" id="val-yaw">-°</div>
+                    <div class="angle-bar-wrap">
+                        <div class="angle-bar" id="val-bar-yaw" style="width: 50%;"></div>
+                    </div>
+                </div>
+                <div class="angles-box">
+                    <div class="angle-label">roll</div>
+                    <div class="angle-value" id="val-roll">-°</div>
+                    <div class="angle-bar-wrap">
+                        <div class="angle-bar" id="val-bar-roll" style="width: 50%;"></div>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="row-stats">
+                <div class="stat-box">
+                    <div class="stat-label">focused!</div>
+                    <div class="stat-value green" id="stat-focused">0m</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-label">distracted</div>
+                    <div class="stat-value red" id="stat-distracted">0m</div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-label">score</div>
+                    <div class="stat-value" id="stat-score">-%</div>
+                </div>
+            </div>
+
+            <div class="log-box" id="log-box"></div>
+
+        </div>
+    </div>
+
+    <!--mediapipe our saviour!-->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+
+    <script>
+        // backend config
+        const WS_URL = '';
+
+        // pose thresholds
+        // TODO allow user to change in future
+        const PITCH_DOWN_MAX = 35;
+        const PITCH_UP_MAX  = -25;
+        const YAW_MAX = 30;
+        const NO_FACE_TIMEOUT = 5000; // seconds
+
+        // state management (react baby, i miss you)
+        let roomCode = '';
+        let socket = null;
+        let currentPose = 'loading';
+        let lastFaceTime = Date.now();
+        let noFaceTimer = null;
+        let focusedSecs = 0;
+        let distractedSecs = 0;
+        let statsInterval = null;
+        let lastPoseSent = null;
+
+        // dom
+        const setupScreen = document.getElementById('setup-screen');
+        const mainScreen = document.getElementById('main-screen');
+        const roomInput = document.getElementById('room-input');
+        const btnStart = document.getElementById('btn-start');
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const camOverlay = document.getElementById('cam-overlay');
+        const camState = document.getElementById('cam-state');
+        const stateText = document.getElementById('state-text');
+        const connDot = document.getElementById('conn-dot');
+        const connLabel = document.getElementById('conn-label');
+        const roomBadge = document.getElementById('room-badge');
+        const logBox = document.getElementById('log-box');
+        const noFaceBanner = document.getElementById('no-face-banner');
+
+        // setup screen
+        roomInput.addEventListener('input', () => {
+            const v = roomInput.value.trim().toUpperCase();
+            btnStart.disabled = v.length <4;
+        });
+
+        btnStart.addEventListener('click', () => {
+            roomCode = roomInput.value.trim().toUpperCase();
+            if (!roomCode) return;
+            roomBadge.textContent = roomCode;
+            startSession();
+        });
+
+        function startSession() {
+            setupScreen.classList.add('hidden');
+            mainScreen.classList.add('visible');
+            // TODO initWebSocket();
+            // TODO initCamera();
+            // TODO startStatsTimer();
+        }
+    </script>
+</body>
